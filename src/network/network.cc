@@ -36,6 +36,9 @@
 #include <cerrno>
 #include <cstring>
 
+#ifdef _WIN32
+#include "src/util/win_windows.h"
+#else
 #include <sys/socket.h>
 #include <sys/types.h>
 #ifdef HAVE_SYS_UIO_H
@@ -44,6 +47,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#endif
 
 #include "src/crypto/byteorder.h"
 #include "src/crypto/crypto.h"
@@ -52,6 +56,22 @@
 #include "src/util/fatal_assert.h"
 
 #include "src/util/timestamp.h"
+
+/* On Windows, sockets are made non-blocking once via ioctlsocket(FIONBIO), so
+   there is no per-call non-blocking flag; error reporting uses WSAGetLastError
+   with WSA* codes rather than errno. */
+#ifdef _WIN32
+#define MSG_DONTWAIT 0
+#define MOSH_NET_ERRNO() ( WSAGetLastError() )
+#define MOSH_EWOULDBLOCK WSAEWOULDBLOCK
+#define MOSH_EAGAIN WSAEWOULDBLOCK
+#define MOSH_EMSGSIZE WSAEMSGSIZE
+#else
+#define MOSH_NET_ERRNO() ( errno )
+#define MOSH_EWOULDBLOCK EWOULDBLOCK
+#define MOSH_EAGAIN EAGAIN
+#define MOSH_EMSGSIZE EMSGSIZE
+#endif
 
 #ifndef MSG_DONTWAIT
 #define MSG_DONTWAIT MSG_NONBLOCK
@@ -147,8 +167,21 @@ void Connection::prune_sockets( void )
   }
 }
 
-Connection::Socket::Socket( int family ) : _fd( socket( family, SOCK_DGRAM, 0 ) )
+Connection::Socket::Socket( int family ) : _fd( static_cast<int>( socket( family, SOCK_DGRAM, 0 ) ) )
 {
+#ifdef _WIN32
+  if ( _fd == static_cast<int>( INVALID_SOCKET ) ) {
+    throw NetworkException( "socket", MOSH_NET_ERRNO() );
+  }
+
+  /* Non-blocking receive/send; replaces the per-call MSG_DONTWAIT used on
+     POSIX. Winsock has no IP_MTU_DISCOVER / IP_RECVTOS ECN plumbing, so those
+     optimizations are simply omitted (mosh degrades gracefully). */
+  u_long nonblock = 1;
+  if ( ioctlsocket( static_cast<SOCKET>( _fd ), FIONBIO, &nonblock ) != 0 ) {
+    throw NetworkException( "ioctlsocket", MOSH_NET_ERRNO() );
+  }
+#else
   if ( _fd < 0 ) {
     throw NetworkException( "socket", errno );
   }
@@ -175,6 +208,7 @@ Connection::Socket::Socket( int family ) : _fd( socket( family, SOCK_DGRAM, 0 ) 
     perror( "setsockopt( IP_RECVTOS )" );
   }
 #endif
+#endif /* _WIN32 */
 }
 
 void Connection::setup( void )
@@ -311,9 +345,15 @@ bool Connection::try_bind( const char* addr, int port_low, int port_high )
     if ( local_addr.sa.sa_family == AF_INET6
          && memcmp( &local_addr.sin6.sin6_addr, &in6addr_any, sizeof( in6addr_any ) ) == 0 ) {
       const int off = 0;
+#ifdef _WIN32
+      if ( setsockopt( sock(), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>( &off ), sizeof( off ) ) ) {
+        fprintf( stderr, "setsockopt( IPV6_V6ONLY, off ) failed\n" );
+      }
+#else
       if ( setsockopt( sock(), IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof( off ) ) ) {
         perror( "setsockopt( IPV6_V6ONLY, off )" );
       }
+#endif
     }
 
     if ( ::bind( sock(), &local_addr.sa, local_addr_len ) == 0 ) {
@@ -374,14 +414,16 @@ void Connection::send( const std::string& s )
 
   std::string p = session.encrypt( px.toMessage() );
 
-  ssize_t bytes_sent = sendto( sock(), p.data(), p.size(), MSG_DONTWAIT, &remote_addr.sa, remote_addr_len );
+  ssize_t bytes_sent
+    = sendto( sock(), p.data(), static_cast<int>( p.size() ), MSG_DONTWAIT, &remote_addr.sa, remote_addr_len );
 
   if ( bytes_sent != static_cast<ssize_t>( p.size() ) ) {
+    int e = MOSH_NET_ERRNO();
     /* Make sendto() failure available to the frontend. */
     send_error = "sendto: ";
-    send_error += strerror( errno );
+    send_error += strerror( e );
 
-    if ( errno == EMSGSIZE ) {
+    if ( e == MOSH_EMSGSIZE ) {
       MTU = DEFAULT_SEND_MTU; /* payload MTU of last resort */
     }
   }
@@ -407,7 +449,7 @@ std::string Connection::recv( void )
     try {
       payload = recv_one( it->fd() );
     } catch ( NetworkException& e ) {
-      if ( ( e.the_errno == EAGAIN ) || ( e.the_errno == EWOULDBLOCK ) ) {
+      if ( ( e.the_errno == MOSH_EAGAIN ) || ( e.the_errno == MOSH_EWOULDBLOCK ) ) {
         continue;
       } else {
         throw;
@@ -423,12 +465,29 @@ std::string Connection::recv( void )
 
 std::string Connection::recv_one( int sock_to_recv )
 {
-  /* receive source address, ECN, and payload in msghdr structure */
   Addr packet_remote_addr;
+  char msg_payload[Session::RECEIVE_MTU];
+  bool congestion_experienced = false;
+  socklen_t packet_remote_addr_len = sizeof packet_remote_addr;
+
+#ifdef _WIN32
+  /* Winsock has no recvmsg()/ancillary-data path, so we use recvfrom() and
+     forgo ECN congestion signaling (the client does not require it). An
+     oversize datagram is reported by Winsock as WSAEMSGSIZE. */
+  ssize_t received_len = recvfrom( static_cast<SOCKET>( sock_to_recv ),
+                                   msg_payload,
+                                   sizeof msg_payload,
+                                   0,
+                                   &packet_remote_addr.sa,
+                                   &packet_remote_addr_len );
+  if ( received_len < 0 ) {
+    throw NetworkException( "recvfrom", MOSH_NET_ERRNO() );
+  }
+#else
+  /* receive source address, ECN, and payload in msghdr structure */
   struct msghdr header;
   struct iovec msg_iovec;
 
-  char msg_payload[Session::RECEIVE_MTU];
   char msg_control[Session::RECEIVE_MTU];
 
   /* receive source address */
@@ -458,9 +517,9 @@ std::string Connection::recv_one( int sock_to_recv )
     throw NetworkException( "Received oversize datagram", errno );
   }
 
-  /* receive ECN */
-  bool congestion_experienced = false;
+  packet_remote_addr_len = header.msg_namelen;
 
+  /* receive ECN */
   struct cmsghdr* ecn_hdr = CMSG_FIRSTHDR( &header );
   if ( ecn_hdr && ecn_hdr->cmsg_level == IPPROTO_IP
        && ( ecn_hdr->cmsg_type == IP_TOS
@@ -474,6 +533,7 @@ std::string Connection::recv_one( int sock_to_recv )
 
     congestion_experienced = ( *ecn_octet_p & 0x03 ) == 0x03;
   }
+#endif /* _WIN32 */
 
   Packet p( session.decrypt( msg_payload, received_len ) );
 
@@ -524,10 +584,10 @@ std::string Connection::recv_one( int sock_to_recv )
   last_heard = timestamp();
 
   if ( server && /* only client can roam */
-       ( remote_addr_len != header.msg_namelen
+       ( remote_addr_len != packet_remote_addr_len
          || memcmp( &remote_addr, &packet_remote_addr, remote_addr_len ) != 0 ) ) {
     remote_addr = packet_remote_addr;
-    remote_addr_len = header.msg_namelen;
+    remote_addr_len = packet_remote_addr_len;
     char host[NI_MAXHOST], serv[NI_MAXSERV];
     int errcode = getnameinfo( &remote_addr.sa,
                                remote_addr_len,
@@ -550,7 +610,7 @@ std::string Connection::port( void ) const
   socklen_t addrlen = sizeof( local_addr );
 
   if ( getsockname( sock(), &local_addr.sa, &addrlen ) < 0 ) {
-    throw NetworkException( "getsockname", errno );
+    throw NetworkException( "getsockname", MOSH_NET_ERRNO() );
   }
 
   char serv[NI_MAXSERV];
@@ -600,6 +660,38 @@ uint64_t Connection::timeout( void ) const
   return RTO;
 }
 
+#ifdef _WIN32
+/* Duplicate a Winsock socket handle so the copy refers to the same underlying
+   socket (dup() semantics), via WSADuplicateSocket + WSASocket. */
+static SOCKET wsa_dup_socket( int src_fd )
+{
+  WSAPROTOCOL_INFOW pi;
+  if ( WSADuplicateSocketW( static_cast<SOCKET>( src_fd ), GetCurrentProcessId(), &pi ) != 0 ) {
+    throw NetworkException( "WSADuplicateSocket", MOSH_NET_ERRNO() );
+  }
+  SOCKET s = WSASocketW( pi.iAddressFamily, pi.iSocketType, pi.iProtocol, &pi, 0, 0 );
+  if ( s == INVALID_SOCKET ) {
+    throw NetworkException( "WSASocket", MOSH_NET_ERRNO() );
+  }
+  return s;
+}
+
+Connection::Socket::~Socket()
+{
+  fatal_assert( closesocket( static_cast<SOCKET>( _fd ) ) == 0 );
+}
+
+Connection::Socket::Socket( const Socket& other ) : _fd( static_cast<int>( wsa_dup_socket( other._fd ) ) ) {}
+
+Connection::Socket& Connection::Socket::operator=( const Socket& other )
+{
+  if ( _fd != other._fd ) {
+    closesocket( static_cast<SOCKET>( _fd ) );
+    _fd = static_cast<int>( wsa_dup_socket( other._fd ) );
+  }
+  return *this;
+}
+#else
 Connection::Socket::~Socket()
 {
   fatal_assert( close( _fd ) == 0 );
@@ -620,6 +712,7 @@ Connection::Socket& Connection::Socket::operator=( const Socket& other )
 
   return *this;
 }
+#endif /* _WIN32 */
 
 bool Connection::parse_portrange( const char* desired_port, int& desired_port_low, int& desired_port_high )
 {

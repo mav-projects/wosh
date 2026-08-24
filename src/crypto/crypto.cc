@@ -37,7 +37,9 @@
 #include <cstring>
 #include <fstream>
 
+#ifndef _WIN32
 #include <sys/resource.h>
+#endif
 
 #include "src/crypto/base64.h"
 #include "src/crypto/byteorder.h"
@@ -281,6 +283,12 @@ const Message Session::decrypt( const char* str, size_t len )
   return ret;
 }
 
+#ifdef _WIN32
+/* Windows has no rlimit/core-dump concept; there is no automatic on-crash
+   memory image written to disk to guard against. These become no-ops. */
+void Crypto::disable_dumping_core( void ) {}
+void Crypto::reenable_dumping_core( void ) {}
+#else
 static rlim_t saved_core_rlimit;
 
 /* Disable dumping core, as a precaution to avoid saving sensitive data
@@ -312,3 +320,4 @@ void Crypto::reenable_dumping_core( void )
     setrlimit( RLIMIT_CORE, &limit );
   }
 }
+#endif

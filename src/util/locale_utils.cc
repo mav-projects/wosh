@@ -68,6 +68,12 @@ const LocaleVar get_ctype( void )
 
 const char* locale_charset( void )
 {
+#ifdef _WIN32
+  /* The native Windows client forces UTF-8 via the console code pages
+     (SetConsoleCP/SetConsoleOutputCP) and does its own UTF-8 handling, so the
+     effective character set is always UTF-8. There is no nl_langinfo(). */
+  return "UTF-8";
+#else
   static const char ASCII_name[] = "US-ASCII";
 
   /* Produce more pleasant name of US-ASCII */
@@ -78,6 +84,7 @@ const char* locale_charset( void )
   }
 
   return ret;
+#endif
 }
 
 bool is_utf8_locale( void )

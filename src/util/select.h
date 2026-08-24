@@ -38,10 +38,116 @@
 #include <csignal>
 #include <cstring>
 
-#include <sys/select.h>
-
 #include "src/util/fatal_assert.h"
 #include "src/util/timestamp.h"
+
+#ifdef _WIN32
+
+/* ==========================================================================
+ * Native Windows Select.
+ *
+ * POSIX select()/pselect() cannot wait on a console input HANDLE (Winsock
+ * select() only accepts SOCKETs). This reimplementation preserves the exact
+ * public API mosh's event loop uses, but waits with WaitForMultipleObjects
+ * over (a) the console input handle and (b) one WSAEVENT per socket.
+ *
+ * Convention shared with the frontend/network port: fd 0 (STDIN_FILENO) means
+ * "the console input handle"; every other fd is a Winsock SOCKET value.
+ *
+ * The console input queue interleaves keystrokes and resize notifications, so
+ * select() drains it: KEY_EVENTs are translated to VT/UTF-8 bytes and buffered
+ * for read_console_input(); WINDOW_BUFFER_SIZE_EVENTs become a synthetic
+ * SIGWINCH. Console control events (Ctrl-C / close) arrive via a
+ * SetConsoleCtrlHandler installed on first add_signal() and are delivered as
+ * SIGINT / SIGTERM.
+ *
+ * Heavy <windows.h>/<winsock2.h> use is confined to select.cc; this header
+ * stays free of them so it can be included widely.
+ * ========================================================================== */
+
+#include <cstddef>
+#include <set>
+#include <string>
+#include <vector>
+
+class Select
+{
+public:
+  static Select& get_instance( void );
+
+  void add_fd( int fd )
+  {
+    fds_.push_back( fd );
+  }
+  void clear_fds( void ) { fds_.clear(); }
+
+  static void add_signal( int signum );
+
+  /* timeout unit: milliseconds; negative timeout means wait forever */
+  int select( int timeout );
+
+  bool read( int fd ) const { return readable_.find( fd ) != readable_.end(); }
+
+  /* This method consumes a signal notification. */
+  bool signal( int signum )
+  {
+    fatal_assert( signum >= 0 );
+    fatal_assert( signum <= MAX_SIGNAL_NUMBER );
+    bool rv = got_signal[signum];
+    got_signal[signum] = 0;
+    return rv;
+  }
+
+  bool any_signal( void ) const
+  {
+    bool rv = false;
+    for ( int i = 0; i < MAX_SIGNAL_NUMBER; i++ ) {
+      rv |= got_signal[i];
+    }
+    return rv;
+  }
+
+  static void set_verbose( unsigned int s_verbose ) { verbose = s_verbose; }
+
+  /* Windows-only: copy up to len translated console-input bytes into buf,
+     returning the number copied (0 if none pending). */
+  size_t read_console_input( char* buf, size_t len );
+
+  /* Called by the console control handler (in select.cc). */
+  static void deliver_signal( int signum );
+
+private:
+  Select();
+  Select( const Select& );
+  Select& operator=( const Select& );
+
+  void clear_got_signal( void )
+  {
+    for ( int i = 0; i <= MAX_SIGNAL_NUMBER; i++ ) {
+      got_signal[i] = 0;
+    }
+  }
+
+  /* Drain the console input queue: KEY_EVENTs -> console_buf_, resize ->
+     SIGWINCH. h is the console input HANDLE (void* to keep windows.h out of
+     this header). Defined in select.cc. */
+  void drain_console( void* h );
+
+  static const int MAX_SIGNAL_NUMBER = 64;
+
+  std::vector<int> fds_;
+  std::set<int> readable_;
+  std::string console_buf_; /* translated VT bytes awaiting read_console_input */
+
+  volatile sig_atomic_t got_signal[MAX_SIGNAL_NUMBER + 1];
+
+  static unsigned int verbose;
+  static bool ctrl_handler_installed;
+};
+
+#else /* !_WIN32 : original POSIX implementation */
+
+#include <sys/select.h>
 
 /* Convenience wrapper for pselect(2).
 
@@ -242,5 +348,7 @@ private:
   int consecutive_polls;
   static unsigned int verbose;
 };
+
+#endif /* _WIN32 */
 
 #endif

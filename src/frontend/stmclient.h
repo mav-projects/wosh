@@ -36,8 +36,10 @@
 #include <memory>
 #include <string>
 
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <termios.h>
+#endif
 
 #include "src/frontend/terminaloverlay.h"
 #include "src/network/networktransport.h"
@@ -57,7 +59,14 @@ private:
   bool escape_requires_lf;
   std::wstring escape_key_help;
 
+#ifdef _WIN32
+  /* Saved console state, restored on exit (DWORD modes + code pages, kept as
+     plain integer types to avoid pulling <windows.h> into this header). */
+  unsigned long saved_input_mode, saved_output_mode;
+  unsigned int saved_input_cp, saved_output_cp;
+#else
   struct termios saved_termios, raw_termios;
+#endif
 
   struct winsize window_size;
 
@@ -97,7 +106,12 @@ public:
              const char* predict_overwrite )
     : ip( s_ip ? s_ip : "" ), port( s_port ? s_port : "" ), key( s_key ? s_key : "" ), escape_key( 0x1E ),
       escape_pass_key( '^' ), escape_pass_key2( '^' ), escape_requires_lf( false ), escape_key_help( L"?" ),
-      saved_termios(), raw_termios(), window_size(), local_framebuffer( 1, 1 ), new_state( 1, 1 ), overlays(),
+#ifdef _WIN32
+      saved_input_mode( 0 ), saved_output_mode( 0 ), saved_input_cp( 0 ), saved_output_cp( 0 ),
+#else
+      saved_termios(), raw_termios(),
+#endif
+      window_size(), local_framebuffer( 1, 1 ), new_state( 1, 1 ), overlays(),
       network(), display( true ) /* use TERM environment var to initialize display */, connecting_notification(),
       repaint_requested( false ), lf_entered( false ), quit_sequence_started( false ), clean_shutdown( false ),
       verbose( s_verbose )

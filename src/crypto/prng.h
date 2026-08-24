@@ -35,10 +35,18 @@
 
 #include "config.h"
 
-#if !defined( HAVE_GETENTROPY ) && !defined( HAVE_GETRANDOM )
+#if defined( _WIN32 )
+/* Use the Windows CNG RNG; no /dev/urandom on Windows. */
+#undef HAVE_URANDOM
+#elif !defined( HAVE_GETENTROPY ) && !defined( HAVE_GETRANDOM )
 #define HAVE_URANDOM 1
 #else
 #undef HAVE_URANDOM
+#endif
+
+#if defined( _WIN32 )
+#include "src/util/win_windows.h"
+#include <bcrypt.h>
 #endif
 
 #include <unistd.h>
@@ -87,7 +95,12 @@ public:
       return;
     }
 
-#if defined( HAVE_GETRANDOM )
+#if defined( _WIN32 )
+    if ( !BCRYPT_SUCCESS( BCryptGenRandom( NULL, static_cast<PUCHAR>( dest ), static_cast<ULONG>( size ),
+                                           BCRYPT_USE_SYSTEM_PREFERRED_RNG ) ) ) {
+      throw CryptoException( "BCryptGenRandom failed" );
+    }
+#elif defined( HAVE_GETRANDOM )
     if ( getrandom( dest, size, 0 ) != static_cast<ssize_t>( size ) ) {
       throw CryptoException( "getrandom fell short" );
     }

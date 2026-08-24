@@ -39,6 +39,32 @@
 #include <stdexcept>
 #include <string>
 
+#ifdef _WIN32
+/* Native Windows: there is no terminfo database. The target terminal
+   (Windows Terminal / any VT-processing console, Win10 1809+) is
+   xterm-compatible, so we hardcode the capabilities mosh probes for instead
+   of querying terminfo. See mosh-win-known-limitations. */
+#include <cstdlib>
+
+using namespace Terminal;
+
+Display::Display( bool use_environment )
+  : has_ech( true ),   /* VT supports ECH (\e[<n>X) */
+    has_bce( true ),   /* xterm-style background-color erase */
+    has_title( true ), /* OSC 0/2 title setting supported */
+    /* Alternate-screen enter/exit (xterm 1049); lets mosh restore the
+       original screen contents on exit. */
+    smcup( "\033[?1049h\033[22;0;0t" ),
+    rmcup( "\033[?1049l\033[23;0;0t" )
+{
+  if ( use_environment && getenv( "MOSH_NO_TERM_INIT" ) ) {
+    smcup = NULL;
+    rmcup = NULL;
+  }
+}
+
+#else /* !_WIN32 : original terminfo-based implementation */
+
 #if defined HAVE_NCURSESW_CURSES_H
 #include <ncursesw/curses.h>
 #include <ncursesw/term.h>
@@ -133,3 +159,5 @@ Display::Display( bool use_environment )
     }
   }
 }
+
+#endif /* !_WIN32 */

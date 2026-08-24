@@ -3,6 +3,13 @@
 Mosh: the mobile shell
 ======================
 
+> **Native Windows client port.** This fork adds a native Windows build of the
+> mosh **client** (`mosh.exe`) — no WSL or Cygwin — that connects to any standard
+> Linux/Unix `mosh-server`. See [**win/README.md**](win/README.md) for usage and
+> build instructions. Derived from upstream
+> [mobile-shell/mosh](https://github.com/mobile-shell/mosh); licensed under GPLv3
+> (see `COPYING`). Everything below is upstream's documentation.
+
 Mosh is a remote terminal application that supports intermittent
 connectivity, allows roaming, and provides speculative local echo
 and line editing of user keystrokes.

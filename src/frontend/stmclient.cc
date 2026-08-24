@@ -40,6 +40,9 @@
 #include <cstring>
 #include <ctime>
 
+#ifdef _WIN32
+#include "src/util/win_windows.h"
+#else
 #include <err.h>
 #include <pwd.h>
 #include <sys/ioctl.h>
@@ -51,12 +54,15 @@
 #elif HAVE_UTIL_H
 #include <util.h>
 #endif
+#endif /* _WIN32 */
 
 #include "src/statesync/completeterminal.h"
 #include "src/statesync/user.h"
 #include "src/util/fatal_assert.h"
 #include "src/util/locale_utils.h"
-#include "src/util/pty_compat.h"
+#ifndef _WIN32
+#include "src/util/pty_compat.h" /* server-only (forkpty); not needed by the client */
+#endif
 #include "src/util/select.h"
 #include "src/util/swrite.h"
 #include "src/util/timestamp.h"
@@ -64,13 +70,63 @@
 
 #include "src/network/networktransport-impl.h"
 
+#ifdef _WIN32
+namespace {
+/* Query the console window size into a struct winsize (Unix ioctl analog). */
+static void win_get_window_size( struct winsize& ws )
+{
+  CONSOLE_SCREEN_BUFFER_INFO csbi;
+  HANDLE hOut = GetStdHandle( STD_OUTPUT_HANDLE );
+  if ( GetConsoleScreenBufferInfo( hOut, &csbi ) ) {
+    ws.ws_col = static_cast<unsigned short>( csbi.srWindow.Right - csbi.srWindow.Left + 1 );
+    ws.ws_row = static_cast<unsigned short>( csbi.srWindow.Bottom - csbi.srWindow.Top + 1 );
+  } else {
+    ws.ws_col = 80;
+    ws.ws_row = 24;
+  }
+  ws.ws_xpixel = 0;
+  ws.ws_ypixel = 0;
+}
+
+/* Put the console into raw mode: no echo/line/processed input, deliver window
+   (resize) events, disable quick-edit; enable VT output processing; force UTF-8
+   code pages. Idempotent, so it also serves as the resume() re-init. */
+static void win_set_raw_mode( void )
+{
+  HANDLE hIn = GetStdHandle( STD_INPUT_HANDLE );
+  HANDLE hOut = GetStdHandle( STD_OUTPUT_HANDLE );
+
+  /* ENABLE_WINDOW_INPUT -> WINDOW_BUFFER_SIZE_EVENT for resize (our SIGWINCH).
+     ENABLE_EXTENDED_FLAGS without ENABLE_QUICK_EDIT_MODE disables quick-edit.
+     All of echo/line/processed/mouse input are left cleared for raw keys
+     (so Ctrl-C arrives as byte 0x03 to forward to the server). */
+  SetConsoleMode( hIn, ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS );
+
+  DWORD om = 0;
+  GetConsoleMode( hOut, &om );
+  om |= ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+#ifdef DISABLE_NEWLINE_AUTO_RETURN
+  om |= DISABLE_NEWLINE_AUTO_RETURN;
+#endif
+  SetConsoleMode( hOut, om );
+
+  SetConsoleCP( CP_UTF8 );
+  SetConsoleOutputCP( CP_UTF8 );
+}
+} // namespace
+#endif /* _WIN32 */
+
 void STMClient::resume( void )
 {
+#ifdef _WIN32
+  win_set_raw_mode();
+#else
   /* Restore termios state */
   if ( tcsetattr( STDIN_FILENO, TCSANOW, &raw_termios ) < 0 ) {
     perror( "tcsetattr" );
     exit( 1 );
   }
+#endif
 
   /* Put terminal in application-cursor-key mode */
   swrite( STDOUT_FILENO, display.open().c_str() );
@@ -95,6 +151,21 @@ void STMClient::init( void )
     exit( 1 );
   }
 
+#ifdef _WIN32
+  /* Save console state so shutdown() can restore it, then enter raw mode. */
+  {
+    HANDLE hIn = GetStdHandle( STD_INPUT_HANDLE );
+    HANDLE hOut = GetStdHandle( STD_OUTPUT_HANDLE );
+    DWORD im = 0, om = 0;
+    GetConsoleMode( hIn, &im );
+    GetConsoleMode( hOut, &om );
+    saved_input_mode = im;
+    saved_output_mode = om;
+    saved_input_cp = GetConsoleCP();
+    saved_output_cp = GetConsoleOutputCP();
+  }
+  win_set_raw_mode();
+#else
   /* Verify terminal configuration */
   if ( tcgetattr( STDIN_FILENO, &saved_termios ) < 0 ) {
     perror( "tcgetattr" );
@@ -118,6 +189,7 @@ void STMClient::init( void )
     perror( "tcsetattr" );
     exit( 1 );
   }
+#endif /* _WIN32 */
 
   /* Put terminal in application-cursor-key mode */
   swrite( STDOUT_FILENO, display.open().c_str() );
@@ -212,10 +284,17 @@ void STMClient::shutdown( void )
   /* Restore terminal and terminal-driver state */
   swrite( STDOUT_FILENO, display.close().c_str() );
 
+#ifdef _WIN32
+  SetConsoleMode( GetStdHandle( STD_INPUT_HANDLE ), saved_input_mode );
+  SetConsoleMode( GetStdHandle( STD_OUTPUT_HANDLE ), saved_output_mode );
+  SetConsoleCP( saved_input_cp );
+  SetConsoleOutputCP( saved_output_cp );
+#else
   if ( tcsetattr( STDIN_FILENO, TCSANOW, &saved_termios ) < 0 ) {
     perror( "tcsetattr" );
     exit( 1 );
   }
+#endif
 
   if ( still_connecting() ) {
     fprintf( stderr,
@@ -244,10 +323,14 @@ void STMClient::main_init( void )
   sel.add_signal( SIGCONT );
 
   /* get initial window size */
+#ifdef _WIN32
+  win_get_window_size( window_size );
+#else
   if ( ioctl( STDIN_FILENO, TIOCGWINSZ, &window_size ) < 0 ) {
     perror( "ioctl TIOCGWINSZ" );
     return;
   }
+#endif
 
   /* local state */
   local_framebuffer = Terminal::Framebuffer( window_size.ws_col, window_size.ws_row );
@@ -313,6 +396,16 @@ bool STMClient::process_user_input( int fd )
   char buf[buf_size];
 
   /* fill buffer if possible */
+#ifdef _WIN32
+  (void)fd;
+  /* Bytes were already read from the console and translated to VT/UTF-8 by the
+     Select event loop; pull them from its buffer here. */
+  ssize_t bytes_read = static_cast<ssize_t>( Select::get_instance().read_console_input( buf, buf_size ) );
+  if ( bytes_read == 0 ) {
+    /* Nothing pending (no EOF concept on the Windows console). Keep running. */
+    return true;
+  }
+#else
   ssize_t bytes_read = read( fd, buf, buf_size );
   if ( bytes_read == 0 ) { /* EOF */
     return false;
@@ -320,6 +413,7 @@ bool STMClient::process_user_input( int fd )
     perror( "read" );
     return false;
   }
+#endif
 
   NetworkType& net = *network;
 
@@ -351,6 +445,9 @@ bool STMClient::process_user_input( int fd )
         }
         return false;
       } else if ( the_byte == 0x1a ) { /* Suspend sequence is escape_key Ctrl-Z */
+#ifdef _WIN32
+        /* Windows has no job-control suspend; ignore the request. */
+#else
         /* Restore terminal and terminal-driver state */
         swrite( STDOUT_FILENO, display.close().c_str() );
 
@@ -367,6 +464,7 @@ bool STMClient::process_user_input( int fd )
         kill( 0, SIGSTOP );
 
         resume();
+#endif
       } else if ( ( the_byte == escape_pass_key ) || ( the_byte == escape_pass_key2 ) ) {
         /* Emulation sequence to type escape_key is escape_key +
            escape_pass_key (that is escape key without Ctrl) */
@@ -410,10 +508,14 @@ bool STMClient::process_user_input( int fd )
 bool STMClient::process_resize( void )
 {
   /* get new size */
+#ifdef _WIN32
+  win_get_window_size( window_size );
+#else
   if ( ioctl( STDIN_FILENO, TIOCGWINSZ, &window_size ) < 0 ) {
     perror( "ioctl TIOCGWINSZ" );
     return false;
   }
+#endif
 
   /* tell remote emulator */
   Parser::Resize res( window_size.ws_col, window_size.ws_row );
